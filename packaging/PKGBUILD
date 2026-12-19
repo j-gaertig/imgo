@@ -1,0 +1,29 @@
+pkgname=imgo
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Command-line AppImage manager for Linux'
+arch=('x86_64' 'aarch64')
+url='https://github.com/j-gaertig/imgo'
+license=('MIT')
+depends=('glibc' 'libgcc')
+makedepends=('cargo')
+optdepends=('gnupg: verify detached OpenPGP signatures with gpgv')
+# Rust's linker cannot consume GCC LTO objects from bundled C dependencies.
+options=('!lto' '!debug')
+
+# Build the local checkout, keeping makepkg's work directories outside Rust's src/.
+build() {
+    cd "$startdir/.."
+    cargo build --release --locked --target-dir "$srcdir/target"
+}
+
+check() {
+    cd "$startdir/.."
+    cargo test --release --frozen --target-dir "$srcdir/target"
+    [[ $("$srcdir/target/release/imgo" --version) == "$pkgname $pkgver" ]]
+}
+
+package() {
+    install -Dm755 "$srcdir/target/release/imgo" "$pkgdir/usr/bin/imgo"
+    install -Dm644 "$startdir/../LICENSE" "$pkgdir/usr/share/licenses/imgo/LICENSE"
+}
