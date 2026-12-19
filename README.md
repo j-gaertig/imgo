@@ -6,8 +6,19 @@ Install AppImages from GitHub, GitLab, URLs or local files. Updates keep your pa
 - `imgo install AppImage/appimagetool` installs an app from GitHub.
 - `imgo list` shows installed apps and versions.
 - `imgo update` lets you review updates before installing them.
+- `imgo repair` refreshes menu entries, icons and commands for all installed apps.
 - `imgo uninstall appimagetool` removes the app and its shortcuts.
 - `imgo help` lists all commands.
+
+### Desktop integration
+If an app appears in search but has no dock icon, run `imgo repair` after upgrading
+imgo, then reopen the app. Use `imgo repair NAME` for just one app. Repair checks
+the installed files against their saved SHA-256 hashes and works offline, including
+for local installs. It does not run the apps or change their versions.
+
+Autostart is managed by the app or your desktop. If a matching autostart entry
+still points to a missing AppImage, imgo warns you but leaves the entry alone.
+Launch the app once from its new shortcut or update its autostart settings.
 
 ### Retrying downloads
 Repeat the same install or update command after an interruption. imgo keeps downloads

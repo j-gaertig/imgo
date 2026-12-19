@@ -125,6 +125,100 @@ fn svg_shortcuts_are_rasterized_and_follow_the_package_lifecycle() {
 }
 
 #[test]
+fn repair_restores_wayland_matching_without_changing_the_package() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = tmp.path();
+    let file = "OpenWhispr.AppImage";
+    let app = with_archive(|archive| {
+        let desktop = "[Desktop Entry]\nName=OpenWhispr\nStartupWMClass=OpenWhispr\nExec=AppRun --no-sandbox %U\n\
+                       [Desktop Action Settings]\nName=Control Panel\nStartupWMClass=Other\n";
+        archive
+            .push_file(
+                desktop.as_bytes(),
+                "/open-whispr.desktop",
+                NodeHeader::default(),
+            )
+            .unwrap();
+    });
+    fs::write(dir.join(file), &app).unwrap();
+    run(dir, &["install", file, "-y"], true);
+    let entry = dir.join("user data/applications/imgo-openwhispr.desktop");
+    let current = fs::read_to_string(&entry).unwrap();
+    assert!(current.contains("\nName=OpenWhispr\n"));
+    assert!(current.contains("\nStartupWMClass=open-whispr\n"));
+    assert!(!current.contains("AppRun") && !current.contains("Control Panel"));
+
+    let old = current.replace("StartupWMClass=open-whispr\n", "");
+    fs::write(&entry, &old).unwrap();
+    fs::remove_file(dir.join(file)).unwrap();
+    let link = dir.join(".local/bin/openwhispr");
+    fs::remove_file(&link).unwrap();
+    let package = dir.join("Documents/imgo/openwhispr");
+    let meta = fs::read(package.join("metadata.json")).unwrap();
+    run(dir, &["repair", "openwhispr"], true);
+    assert_eq!(fs::read_to_string(&entry).unwrap(), current);
+    assert_eq!(fs::read(&link).unwrap(), app);
+    assert_eq!(fs::read(package.join("metadata.json")).unwrap(), meta);
+
+    fs::write(&entry, &old).unwrap();
+    fs::write(&link, image(1)).unwrap();
+    assert!(run(dir, &["repair"], false).contains("SHA-256"));
+    assert_eq!(fs::read_to_string(&entry).unwrap(), old);
+}
+
+#[test]
+fn distinct_window_classes_survive_and_stale_autostart_is_only_reported() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = tmp.path();
+    let file = "Tool.AppImage";
+    let entry = dir.join("user data/applications/imgo-tool.desktop");
+    let startup = dir.join(".config/autostart/tool.desktop");
+    fs::create_dir_all(startup.parent().unwrap()).unwrap();
+    let stale = format!(
+        "[Desktop Entry]\nExec=\"{}/Old Tool.AppImage\" --background\nNoDisplay=true\n",
+        dir.display()
+    );
+    fs::write(&startup, &stale).unwrap();
+    fs::write(
+        dir.join(file),
+        with_metadata(
+            "[Desktop Entry]\nName=Tool\nStartupWMClass=Tool Window\n",
+            None,
+        ),
+    )
+    .unwrap();
+    let output = run(dir, &["install", file, "-y"], true);
+    assert!(output.contains("Old Tool.AppImage") && output.contains("autostart"));
+    assert!(
+        fs::read_to_string(&entry)
+            .unwrap()
+            .contains("\nStartupWMClass=Tool Window\n")
+    );
+    assert_eq!(fs::read_to_string(&startup).unwrap(), stale);
+
+    fs::write(
+        dir.join(file),
+        with_metadata("[Desktop Entry]\nName=New Tool\n", None),
+    )
+    .unwrap();
+    fs::write(&startup, format!("{stale}Hidden=true\n")).unwrap();
+    let output = run(dir, &["update", file, "-y"], true);
+    assert!(!output.contains("Warning"));
+    assert!(
+        fs::read_to_string(&entry)
+            .unwrap()
+            .contains("\nStartupWMClass=tool\n")
+    );
+    fs::write(&startup, stale.replace("Old Tool.AppImage", file)).unwrap();
+    assert_eq!(run(dir, &["repair", "-q"], true), "");
+    run(dir, &["uninstall", "tool", "-y"], true);
+    assert_eq!(
+        fs::read_to_string(&startup).unwrap(),
+        stale.replace("Old Tool.AppImage", file)
+    );
+}
+
+#[test]
 fn yaml_defaults_and_embedded_versions_work_without_executing_the_app() {
     let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = tmp.path();

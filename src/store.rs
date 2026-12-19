@@ -375,6 +375,33 @@ impl Store {
         Ok(())
     }
 
+    pub fn repair(&self, name: Option<String>) -> Result<()> {
+        let names = match name {
+            Some(name) => vec![name],
+            None => self.names()?,
+        };
+        if names.is_empty() && !self.quiet {
+            ui::empty();
+        }
+        let mut failed = 0;
+        for name in names {
+            let result = self.load(&name).and_then(|meta| {
+                verify::installed(&self.image(&name), &meta.sha256)?;
+                self.sync_current(&meta)
+            });
+            match result {
+                Ok(()) if !self.quiet => ui::row(&format!("Refreshed shortcuts for {name}")),
+                Ok(()) => {}
+                Err(error) => {
+                    ui::error(&format!("{name}: {error:#}"));
+                    failed += 1;
+                }
+            }
+        }
+        ensure!(failed == 0, "Failed repairs: {failed}");
+        Ok(())
+    }
+
     fn integrate(&self, meta: &Metadata) -> Result<()> {
         let image = self.image(&meta.name).canonicalize()?;
         menu::sync(&meta.name, &image, &meta.filename)

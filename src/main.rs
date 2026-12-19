@@ -35,6 +35,7 @@ imgo  Manage AppImages
 
   install SOURCE          Install from a file, URL or project
   update [NAME] [SOURCE]  Review and apply updates
+  repair [NAME]           Refresh shortcuts without downloading updates
   list [NAME]             List packages and versions
   info NAME               Show package details
   uninstall NAME          Remove a package and its shortcuts
@@ -107,6 +108,12 @@ enum Command {
         yes: bool,
         #[command(flatten)]
         options: Options,
+    },
+    /// Verify installed files and refresh menu entries and commands offline.
+    #[command(help_template = HELP, override_usage = "imgo repair [NAME] [OPTIONS]")]
+    Repair {
+        /// Installed package name (default: all packages)
+        name: Option<String>,
     },
     /// List all packages or a single package.
     #[command(help_template = HELP, override_usage = "imgo list [NAME] [OPTIONS]")]
@@ -213,6 +220,7 @@ fn run(cli: Cli) -> Result<()> {
             let source = source.as_deref().map(Source::parse).transpose()?;
             store.update(Target::One(name, source), &options, check, yes)
         }
+        Command::Repair { name } => store.repair(name),
         Command::List {
             name,
             versions,

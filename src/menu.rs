@@ -18,14 +18,31 @@ use rustix::fs::{Access, access};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::ui;
+use crate::{naming, ui};
 
 #[derive(Default)]
 struct Details {
     title: Option<String>,
+    desktop_id: Option<String>,
+    wm_class: Option<String>,
     version: Option<String>,
     icon: Option<Vec<u8>>,
     game: bool,
+}
+
+impl Details {
+    fn window_class(&self) -> Option<&str> {
+        // COSMIC also matches Name. When it already covers the X11 class,
+        // use the free slot for the Wayland app ID without changing pinned IDs.
+        let class = self.wm_class.as_deref();
+        let id = self.desktop_id.as_deref();
+        if let (Some(class), Some(title)) = (class, &self.title)
+            && title.eq_ignore_ascii_case(class)
+        {
+            return id.or(Some(class));
+        }
+        class.or(id)
+    }
 }
 
 pub fn embedded_version(image: &Path) -> Option<String> {
@@ -163,6 +180,14 @@ fn icon_png(data: Vec<u8>) -> Option<Vec<u8>> {
     pixels.encode_png().ok()
 }
 
+fn desktop_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines()
+        .map(str::trim)
+        .skip_while(|l| *l != "[Desktop Entry]")
+        .skip(1)
+        .take_while(|l| !l.starts_with('['))
+}
+
 fn parse_details<'a>(
     paths: impl Iterator<Item = &'a str>,
     mut read: impl FnMut(&str, u64) -> Option<Vec<u8>>,
@@ -183,23 +208,28 @@ fn parse_details<'a>(
         if (filename.ends_with(".png") || filename.ends_with(".svg")) && icons.len() < 8 {
             icons.push(filename.to_owned());
         }
-        if !filename.ends_with(".desktop") || details.title.is_some() {
+        let Some(id) = filename.strip_suffix(".desktop") else {
+            continue;
+        };
+        if details.title.is_some() {
             continue;
         }
         let Some(data) = read(filename, 128 * 1024) else {
             continue;
         };
         let text = String::from_utf8_lossy(&data);
+        details.desktop_id = naming::validate_name(id).is_ok().then(|| id.to_owned());
+        details.wm_class = None;
         // Never copy Exec, actions or other commands from the embedded launcher.
-        for line in text
-            .lines()
-            .map(str::trim)
-            .skip_while(|l| *l != "[Desktop Entry]")
-            .skip(1)
-            .take_while(|l| !l.starts_with('['))
-        {
+        for line in desktop_lines(&text) {
             if let Some(title) = line.strip_prefix("Name=").filter(|s| !s.is_empty()) {
                 details.title = Some(title.to_owned());
+            } else if let Some(class) = line.strip_prefix("StartupWMClass=").map(str::trim)
+                && !class.is_empty()
+                && class.len() <= 255
+                && !class.contains(char::is_control)
+            {
+                details.wm_class = Some(class.to_owned());
             } else if let Some(version) = line
                 .strip_prefix("X-AppImage-Version=")
                 .or_else(|| line.strip_prefix("X-App-Version="))
@@ -240,16 +270,54 @@ fn parse_details<'a>(
     details
 }
 
-fn data_home() -> Option<PathBuf> {
-    env::var_os("XDG_DATA_HOME")
+fn xdg_home(var: &str, fallback: &str) -> Option<PathBuf> {
+    env::var_os(var)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| {
             env::var_os("HOME")
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
-                .map(|p| p.join(".local/share"))
+                .map(|p| p.join(fallback))
         })
+}
+
+// Autostart belongs to the app or the user. Only diagnose simple, stale paths.
+fn check_autostart(id: &str, name: &str) {
+    let Some(home) = xdg_home("XDG_CONFIG_HOME", ".config") else {
+        return;
+    };
+    let entry = home.join(format!("autostart/{id}.desktop"));
+    if entry.is_symlink() || !entry.is_file() {
+        return;
+    }
+    let Ok(text) = fs::read_to_string(&entry) else {
+        return;
+    };
+    let mut command = None;
+    for line in desktop_lines(&text) {
+        if matches!(line, "Hidden=true" | "X-GNOME-Autostart-enabled=false") {
+            return;
+        }
+        if let Some(exec) = line.strip_prefix("Exec=") {
+            command = if let Some(quoted) = exec.strip_prefix('"') {
+                quoted.split_once('"').map(|(path, _)| path)
+            } else {
+                exec.split_ascii_whitespace().next()
+            };
+        }
+    }
+    if let Some(path) = command
+        && path.ends_with(".AppImage")
+        && !path.contains(['\\', '%'])
+        && Path::new(path).is_absolute()
+        && matches!(Path::new(path).try_exists(), Ok(false))
+    {
+        ui::warning(&format!(
+            "{name}: {} still points to missing {path}. Launch the app once or update its autostart settings.",
+            entry.display()
+        ));
+    }
 }
 
 fn value(s: &str) -> String {
@@ -359,7 +427,7 @@ pub fn sync(name: &str, image: &Path, filename: &str) -> Result<()> {
 }
 
 fn register(name: &str, image: &Path, filename: &str) -> Result<()> {
-    let home = data_home().context("Set XDG_DATA_HOME or HOME")?;
+    let home = xdg_home("XDG_DATA_HOME", ".local/share").context("Set XDG_DATA_HOME or HOME")?;
     let entry = home.join(format!("applications/imgo-{name}.desktop"));
     let replace = owned(&entry, image)?;
     ensure!(
@@ -379,6 +447,10 @@ fn register(name: &str, image: &Path, filename: &str) -> Result<()> {
         .trim_end_matches("-x86_64")
         .trim_end_matches("-aarch64");
     let title = value(details.title.as_deref().unwrap_or(fallback));
+    let window_class = details
+        .window_class()
+        .map(|class| format!("StartupWMClass={}\n", value(class)))
+        .unwrap_or_default();
     let category = if details.game { "Game" } else { "Utility" };
     let icon_path = home.join(format!("imgo/{name}.png"));
     let icon_value = value(icon_path.to_str().context("Icon path must be UTF-8")?);
@@ -394,7 +466,7 @@ fn register(name: &str, image: &Path, filename: &str) -> Result<()> {
         "application-x-executable".to_owned()
     };
     let contents = format!(
-        "[Desktop Entry]\nType=Application\nName={title}\nExec={}\nIcon={icon}\nTerminal=false\nCategories={category};\n{}\n",
+        "[Desktop Entry]\nType=Application\nName={title}\nExec={}\nIcon={icon}\n{window_class}Terminal=false\nCategories={category};\n{}\n",
         exec(path),
         marker(image)
     );
@@ -420,6 +492,9 @@ fn register(name: &str, image: &Path, filename: &str) -> Result<()> {
     if had_icon && icon == "application-x-executable" && icon_path.is_file() {
         fs::remove_file(icon_path)?;
     }
+    if let Some(id) = &details.desktop_id {
+        check_autostart(id, name);
+    }
     Ok(())
 }
 
@@ -428,7 +503,7 @@ pub fn remove(name: &str, image: &Path) -> Result<()> {
     if linked(&link, image) {
         fs::remove_file(link)?;
     }
-    let Some(home) = data_home() else {
+    let Some(home) = xdg_home("XDG_DATA_HOME", ".local/share") else {
         return Ok(());
     };
     let entry = home.join(format!("applications/imgo-{name}.desktop"));
