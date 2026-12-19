@@ -123,15 +123,11 @@ impl Checks {
     pub fn verify(&self, package: &Package, path: &Path, actual: &str) -> Result<Vec<String>> {
         let mut verified = Vec::new();
         let companion = |extensions: &[&str]| {
-            package
-                .companions
-                .iter()
-                .find(|a| {
-                    a.name
-                        .strip_prefix(&package.filename)
-                        .is_some_and(|ext| extensions.contains(&ext))
-                })
-                .map(|a| a.url.as_str())
+            package.companions.iter().find(|a| {
+                a.name
+                    .strip_prefix(&package.filename)
+                    .is_some_and(|ext| extensions.contains(&ext))
+            })
         };
         if let Some(expected) = &self.sha256 {
             ensure!(expected == actual, "SHA-256 does not match --sha256");
@@ -146,8 +142,11 @@ impl Checks {
         }
         let reference = |explicit: &Option<String>, extensions: &[&str]| {
             match explicit {
-                Some(value) => Some(read_reference(value)),
-                None => companion(extensions).map(download::small_file),
+                Some(value) => Some(match package.companions.iter().find(|a| a.url == *value) {
+                    Some(asset) => asset.small_file(),
+                    None => read_reference(value),
+                }),
+                None => companion(extensions).map(|asset| asset.small_file()),
             }
             .transpose()
         };
@@ -169,21 +168,31 @@ impl Checks {
     }
 }
 
-pub fn copy_image(mut input: impl Read, mut output: impl Write) -> Result<String> {
-    let mut buf = [0u8; 65536];
+pub fn read_header(mut input: impl Read) -> Result<[u8; 64]> {
+    let mut buf = [0; 64];
     input
-        .read_exact(&mut buf[..64])
+        .read_exact(&mut buf)
         .context("Incomplete AppImage header")?;
     ensure!(
         &buf[..4] == b"\x7fELF" && &buf[8..10] == b"AI" && matches!(buf[10], 1 | 2),
         "Not an AppImage (missing ELF/AI magic)"
     );
+    Ok(buf)
+}
+
+pub fn copy_image(mut input: impl Read, mut output: impl Write) -> Result<String> {
+    let header = read_header(&mut input)?;
     let mut hash = Sha256::new();
-    let mut count = 64;
-    while count != 0 {
+    hash.update(header);
+    output.write_all(&header)?;
+    let mut buf = [0u8; 65536];
+    loop {
+        let count = input.read(&mut buf)?;
+        if count == 0 {
+            break;
+        }
         hash.update(&buf[..count]);
         output.write_all(&buf[..count])?;
-        count = input.read(&mut buf)?;
     }
     Ok(hex::encode(hash.finalize()))
 }

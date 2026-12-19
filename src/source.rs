@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::{
-    download, naming,
+    cache::Download,
+    naming,
     releases::{self, Asset},
 };
 
@@ -48,8 +49,8 @@ pub struct Package {
 
 pub enum Payload {
     Local(File),
-    Download(Box<ureq::Body>),
-    Release(String),
+    Download(Box<Download>),
+    Release(Asset),
 }
 
 impl Source {
@@ -136,6 +137,8 @@ impl Source {
         channel: &Channel,
         tag: Option<&str>,
         etag: Option<&str>,
+        pin: Option<&str>,
+        installing: bool,
     ) -> Result<Option<Package>> {
         if self.repo().is_none() {
             ensure!(
@@ -157,16 +160,12 @@ impl Source {
                 (name, Payload::Local(file))
             }
             Self::Url { url } => {
-                let Some((filename, response)) = download::direct(url, etag)? else {
+                let Some((filename, tag, download)) = Download::direct(url, etag, pin, installing)?
+                else {
                     return Ok(None);
                 };
-                new_etag = response
-                    .headers()
-                    .get("etag")
-                    .and_then(|v| v.to_str().ok())
-                    .filter(|v| v.starts_with('"') && v.ends_with('"'))
-                    .map(str::to_owned);
-                (filename, Payload::Download(Box::new(response.into_body())))
+                new_etag = tag;
+                (filename, Payload::Download(Box::new(download)))
             }
             _ => {
                 let release = releases::latest(self, channel, tag)?;
@@ -176,7 +175,7 @@ impl Source {
                     etag: None,
                     version: Some(release.tag.clone()),
                     digest: asset.digest.clone(),
-                    payload: Payload::Release(asset.url.clone()),
+                    payload: Payload::Release(asset.clone()),
                     companions: release.assets,
                 }));
             }

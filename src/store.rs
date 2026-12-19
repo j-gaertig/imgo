@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use crate::{
-    Options, download, menu, naming, releases,
+    Options,
+    cache::Download,
+    menu, naming, releases,
     source::{Channel, Package, Payload, Source},
     ui::{self, Action},
     verify::{self, Checks},
@@ -441,7 +443,8 @@ impl Store {
             .filter(|old| old.source == source && checks == Checks::default())
             .and_then(|old| old.etag.as_deref());
         let tag = options.tag.as_deref();
-        let mut package = match source.open(&channel, tag, etag)? {
+        let pin = checks.sha256.as_deref();
+        let mut package = match source.open(&channel, tag, etag, pin, previous.is_none())? {
             Some(package) => package,
             None => {
                 let old = previous
@@ -451,7 +454,7 @@ impl Store {
                     return Ok(None);
                 }
                 source
-                    .open(&channel, tag, None)?
+                    .open(&channel, tag, None, pin, false)?
                     .context("Download retry failed")?
             }
         };
@@ -519,7 +522,8 @@ impl Store {
                 contents: Contents::Release(Box::new(package)),
             }));
         }
-        let (stage, sha256, verified_by) = self.stage(&name, &mut package, &checks)?;
+        let (stage, sha256, verified_by) =
+            self.stage(&name, &mut package, &checks, previous.is_none())?;
         let version = if source.repo().is_some() {
             package.version
         } else {
@@ -554,22 +558,29 @@ impl Store {
         name: &str,
         package: &mut Package,
         checks: &Checks,
+        installing: bool,
     ) -> Result<(TempDir, String, Vec<String>)> {
         fs::create_dir_all(&self.root)?;
+        if let Payload::Release(asset) = &package.payload {
+            package.payload = Payload::Download(Box::new(Download::asset(asset, installing)?));
+        }
+        // Keep interrupted transfers out of the installation directory.
+        let input = match &mut package.payload {
+            Payload::Local(file) => file.try_clone()?,
+            Payload::Download(download) => {
+                download.fetch(name, self.progress && !self.quiet, &self.root)?
+            }
+            Payload::Release(_) => unreachable!(),
+        };
         let stage = tempfile::Builder::new()
             .prefix(".imgo-")
             .tempdir_in(&self.root)?;
         let path = stage.path().join(format!("{name}.AppImage"));
         let mut output = File::create_new(&path)?;
-        let mut receive = |body: &mut ureq::Body| {
-            let bar = ui::download(name, body.content_length(), self.progress && !self.quiet);
-            verify::copy_image(bar.wrap_read(body.as_reader()), &mut output)
-        };
-        let sha256 = match &mut package.payload {
-            Payload::Local(file) => verify::copy_image(file, &mut output)?,
-            Payload::Download(body) => receive(body)?,
-            Payload::Release(url) => receive(download::get(url)?.body_mut())?,
-        };
+        let sha256 = verify::copy_image(input, &mut output)?;
+        if let Payload::Download(download) = &mut package.payload {
+            download.finish(&sha256)?;
+        }
         let verified_by = checks.verify(package, &path, &sha256)?;
         output.set_permissions(Permissions::from_mode(0o755))?;
         output.sync_all()?;
@@ -583,7 +594,8 @@ impl Store {
         let stage = match contents {
             Contents::Staged(stage) => stage,
             Contents::Release(mut package) => {
-                let (stage, _, verified_by) = self.stage(&name, &mut package, &meta.checks)?;
+                let (stage, _, verified_by) =
+                    self.stage(&name, &mut package, &meta.checks, previous.is_none())?;
                 meta.verified_by = verified_by;
                 stage
             }

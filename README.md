@@ -9,6 +9,30 @@ Install AppImages from GitHub, GitLab, URLs or local files. Updates keep your pa
 - `imgo uninstall appimagetool` removes the app and its shortcuts.
 - `imgo help` lists all commands.
 
+### Retrying downloads
+Repeat the same install or update command after an interruption. imgo keeps downloads
+in a private `/tmp/imgo-<uid>` directory (or under `$TMPDIR` if set). It resumes partial
+downloads when the server supports byte ranges and a strong ETag or SHA-256 identifies
+the file. Otherwise it starts over.
+
+imgo verifies completed downloads before reuse. It still checks release metadata and
+revalidates direct links with ETags. For links without a validator, only install retries
+within 15 minutes reuse the cached file. Updates check those links again.
+The cache is disposable and may be cleared by the system, for example at reboot.
+
+### Private GitHub repositories
+Install the [GitHub CLI](https://cli.github.com/) and run `gh auth login` for `github.com`
+with an account that can read the repository's releases. Use the same commands as for public repositories:
+```sh
+imgo list --versions owner/repo
+imgo install owner/repo
+imgo update repo
+```
+imgo checks access by requesting releases through `gh api`. It also uses `gh` to download
+release assets, including checksums and signatures. Credentials stay with `gh`.
+Public repositories still work without `gh`. Use `owner/repo` or the repository URL
+for private releases, not a direct download link.
+
 ## Installation
 Download the [latest release](https://github.com/j-gaertig/imgo/releases/latest) for Linux (x86-64).
 <details><summary>Install with pacman or APT</summary>

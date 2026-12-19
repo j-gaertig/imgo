@@ -2,16 +2,18 @@ use std::{
     env,
     fs::{self, File},
     io::{BufReader, Read, Write},
-    os::unix::fs::symlink,
+    os::unix::fs::{FileExt, symlink},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
 use backhand::{FilesystemReader, InnerNode};
+use dwarfs::{Archive, AsChunks, InodeKind, positioned_io::Slice};
 use elf::{
     endian::AnyEndian,
     file::{FileHeader, parse_ident},
 };
+use resvg::{tiny_skia, usvg};
 use rustix::fs::{Access, access};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -62,6 +64,11 @@ fn details(image: &Path) -> Result<Details> {
         .context("Invalid ELF header")?;
     let end = file.metadata()?.len();
     ensure!(offset < end, "No embedded filesystem");
+    let mut magic = [0; 6];
+    file.read_exact_at(&mut magic, offset)?;
+    if &magic == b"DWARFS" {
+        return dwarfs_details(Slice::new(file, offset, Some(end - offset)));
+    }
     let archive = FilesystemReader::from_reader_with_offset(BufReader::new(file), offset)?;
     let read = |name: &str, limit: u64| -> Option<Vec<u8>> {
         let mut path = Path::new("/").join(name);
@@ -89,16 +96,91 @@ fn details(image: &Path) -> Result<Details> {
         }
         None
     };
-    let mut details = Details::default();
-    let mut icons = vec![".DirIcon".to_owned()];
-    for entry in archive
-        .files()
-        .filter(|e| e.fullpath.parent() == Some(Path::new("/")))
-    {
-        let Some(filename) = entry.fullpath.file_name().and_then(|s| s.to_str()) else {
+    let paths = archive.files().filter_map(|entry| entry.fullpath.to_str());
+    Ok(parse_details(paths, read))
+}
+
+fn dwarfs_details(file: Slice<File>) -> Result<Details> {
+    let mut config = dwarfs::archive::Config::default();
+    config.block_cache_size_limit(128 * 1024 * 1024);
+    let (index, mut archive) = Archive::new_with_config(file, &config)?;
+    let mut paths = Vec::new();
+    for dir in ["/", "/usr/share/metainfo/", "/usr/share/appdata/"] {
+        let Some(folder) = index
+            .get_path(dir.split('/').filter(|s| !s.is_empty()))
+            .and_then(|n| n.as_dir())
+        else {
             continue;
         };
-        if filename.ends_with(".png") {
+        paths.extend(folder.entries().map(|e| format!("{dir}{}", e.name())));
+    }
+    let read = |name: &str, limit: u64| {
+        let mut path = Path::new("/").join(name);
+        for _ in 0..5 {
+            let node = index.get_path(
+                path.to_str()?
+                    .split('/')
+                    .filter(|s| !s.is_empty() && *s != "."),
+            )?;
+            match node.classify() {
+                InodeKind::Symlink(link) => path = path.parent()?.join(link.target()),
+                InodeKind::File(file) if file.as_chunks().total_size() <= limit => {
+                    return file.read_to_vec(&mut archive).ok();
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+    Ok(parse_details(paths.iter().map(String::as_str), read))
+}
+
+fn icon_png(data: Vec<u8>) -> Option<Vec<u8>> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(data);
+    }
+    // Rasterize untrusted SVGs without resolving external files or nested images.
+    let mut resolvers = usvg::Resolvers::default();
+    resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
+    resolvers.image_href.resolve_data = Box::new(|_, _, _, _| None);
+    let tree = usvg::Tree::from_str(
+        std::str::from_utf8(&data).ok()?,
+        &usvg::Options::default(),
+        &resolvers,
+    )
+    .ok()?;
+    let size = tree.size();
+    let scale = 512.0 / size.width().max(size.height());
+    let mut pixels = tiny_skia::Pixmap::new(512, 512)?;
+    let transform = tiny_skia::Transform::from_scale(scale, scale).post_translate(
+        (512.0 - size.width() * scale) / 2.0,
+        (512.0 - size.height() * scale) / 2.0,
+    );
+    resvg::render(&tree, transform, &mut pixels.as_mut());
+    if pixels.pixels().iter().all(|p| p.alpha() == 0) {
+        return None;
+    }
+    pixels.encode_png().ok()
+}
+
+fn parse_details<'a>(
+    paths: impl Iterator<Item = &'a str>,
+    mut read: impl FnMut(&str, u64) -> Option<Vec<u8>>,
+) -> Details {
+    let mut details = Details::default();
+    let mut icons = vec![".DirIcon".to_owned()];
+    let mut metainfo = Vec::new();
+    for path in paths {
+        if (path.starts_with("/usr/share/metainfo/") || path.starts_with("/usr/share/appdata/"))
+            && (path.ends_with(".metainfo.xml") || path.ends_with(".appdata.xml"))
+            && metainfo.len() < 8
+        {
+            metainfo.push(path);
+        }
+        let Some(filename) = path.strip_prefix('/').filter(|s| !s.contains('/')) else {
+            continue;
+        };
+        if (filename.ends_with(".png") || filename.ends_with(".svg")) && icons.len() < 8 {
             icons.push(filename.to_owned());
         }
         if !filename.ends_with(".desktop") || details.title.is_some() {
@@ -125,21 +207,20 @@ fn details(image: &Path) -> Result<Details> {
                 // Plain Version= is the desktop entry specification, not the app version.
                 details.version = version_value(version);
             } else if let Some(icon) = line.strip_prefix("Icon=") {
-                icons.insert(0, format!("{}.png", icon.trim_end_matches(".png")));
+                if icon.ends_with(".png") || icon.ends_with(".svg") {
+                    icons.insert(0, icon.to_owned());
+                } else {
+                    icons.insert(0, format!("{icon}.svg"));
+                    icons.insert(0, format!("{icon}.png"));
+                }
             } else if let Some(categories) = line.strip_prefix("Categories=") {
                 details.game = categories.split(';').any(|c| c == "Game");
             }
         }
     }
     if details.version.is_none() {
-        details.version = archive
-            .files()
-            .filter_map(|node| node.fullpath.to_str())
-            .filter(|p| {
-                (p.starts_with("/usr/share/metainfo/") || p.starts_with("/usr/share/appdata/"))
-                    && (p.ends_with(".metainfo.xml") || p.ends_with(".appdata.xml"))
-            })
-            .take(8)
+        details.version = metainfo
+            .into_iter()
             .find_map(|path| appstream_version(&read(path, 1024 * 1024)?));
     }
     if details.version.is_none() {
@@ -155,8 +236,8 @@ fn details(image: &Path) -> Result<Details> {
         .iter()
         .take(8)
         .filter_map(|s| read(s, 4 * 1024 * 1024))
-        .find(|data| data.starts_with(b"\x89PNG\r\n\x1a\n"));
-    Ok(details)
+        .find_map(icon_png);
+    details
 }
 
 fn data_home() -> Option<PathBuf> {

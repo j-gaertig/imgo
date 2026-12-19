@@ -1,5 +1,5 @@
 pkgname=imgo
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc='Command-line AppImage manager for Linux'
 arch=('x86_64' 'aarch64')
@@ -7,7 +7,8 @@ url='https://github.com/j-gaertig/imgo'
 license=('MIT')
 depends=('glibc' 'libgcc')
 makedepends=('cargo')
-optdepends=('gnupg: verify detached OpenPGP signatures with gpgv')
+optdepends=('gnupg: verify detached OpenPGP signatures with gpgv'
+            'github-cli: access private GitHub releases')
 # Rust's linker cannot consume GCC LTO objects from bundled C dependencies.
 options=('!lto' '!debug')
 

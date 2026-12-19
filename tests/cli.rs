@@ -20,6 +20,7 @@ fn answer(dir: &Path, args: &[&str], input: &str, success: bool) -> String {
     let mut child = Command::new(env!("CARGO_BIN_EXE_imgo"))
         .current_dir(dir)
         .env("HOME", dir)
+        .env("TMPDIR", dir)
         .env_remove("IMGO_HOME")
         .env_remove("XDG_CONFIG_HOME")
         .env("PATH", dir.join(".local/bin"))
@@ -58,29 +59,69 @@ fn image(marker: u8) -> Vec<u8> {
 }
 
 fn with_metadata(desktop: &str, xml: Option<&str>) -> Vec<u8> {
+    with_archive(|archive| {
+        archive
+            .push_file(desktop.as_bytes(), "/tool.desktop", NodeHeader::default())
+            .unwrap();
+        if let Some(xml) = xml {
+            archive
+                .push_dir_all("/usr/share/metainfo", NodeHeader::default())
+                .unwrap();
+            archive
+                .push_file(
+                    xml.as_bytes(),
+                    "/usr/share/metainfo/tool.metainfo.xml",
+                    NodeHeader::default(),
+                )
+                .unwrap();
+        }
+    })
+}
+
+fn with_archive<'a>(populate: impl FnOnce(&mut FilesystemWriter<'a, 'a, 'a>)) -> Vec<u8> {
     let mut header = image(0);
     header.truncate(64);
     header[20] = 1;
     header[40] = 64;
     let mut file = Cursor::new(header);
     let mut archive = FilesystemWriter::default();
-    archive
-        .push_file(desktop.as_bytes(), "/tool.desktop", NodeHeader::default())
-        .unwrap();
-    if let Some(xml) = xml {
+    populate(&mut archive);
+    archive.write_with_offset(&mut file, 64).unwrap();
+    file.into_inner()
+}
+
+#[test]
+fn svg_shortcuts_are_rasterized_and_follow_the_package_lifecycle() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = tmp.path();
+    let file = "Tool.AppImage";
+    let app = with_archive(|archive| {
+        let desktop = "[Desktop Entry]\nName=Tool\nIcon=org.example.Tool\n";
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/></svg>"#;
         archive
-            .push_dir_all("/usr/share/metainfo", NodeHeader::default())
+            .push_file(desktop.as_bytes(), "/tool.desktop", NodeHeader::default())
             .unwrap();
         archive
             .push_file(
-                xml.as_bytes(),
-                "/usr/share/metainfo/tool.metainfo.xml",
+                svg.as_bytes(),
+                "/org.example.Tool.svg",
                 NodeHeader::default(),
             )
             .unwrap();
-    }
-    archive.write_with_offset(&mut file, 64).unwrap();
-    file.into_inner()
+    });
+    fs::write(dir.join(file), app).unwrap();
+    run(dir, &["install", file, "-y"], true);
+    let icon = dir.join("user data/imgo/tool.png");
+    let entry = dir.join("user data/applications/imgo-tool.desktop");
+    assert!(
+        fs::read_to_string(entry)
+            .unwrap()
+            .contains(&format!("Icon={}\n", icon.display()))
+    );
+    let png = resvg::tiny_skia::Pixmap::load_png(&icon).unwrap();
+    assert_eq!(png.pixel(256, 256).unwrap().red(), 255);
+    run(dir, &["uninstall", "tool", "-y"], true);
+    assert!(!icon.exists());
 }
 
 #[test]
@@ -249,13 +290,193 @@ fn server(responses: Vec<Vec<u8>>) -> String {
 }
 
 #[test]
+fn interrupted_http_resumes_and_revalidates_before_reusing_a_cancelled_install() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = tmp.path();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/latest", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let body = image(1);
+        for request in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let headers = BufReader::new(&stream)
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .to_lowercase();
+            match request {
+                0 => {
+                    write!(stream, "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Disposition: attachment; filename=\"Tool.AppImage\"\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n").unwrap();
+                    stream.write_all(&body[..20000]).unwrap();
+                }
+                1 => {
+                    assert!(headers.contains("range: bytes=20000-"), "{headers}");
+                    assert!(headers.contains("if-range: \"v1\""));
+                    write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 20000-99999/100000\r\nContent-Length: 80000\r\nConnection: close\r\n\r\n").unwrap();
+                    stream.write_all(&body[20000..]).unwrap();
+                }
+                _ => {
+                    assert!(headers.contains("if-none-match: \"v1\""));
+                    write!(
+                        stream,
+                        "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    });
+    run(dir, &["install", &url, "-y"], false);
+    assert!(answer(dir, &["install", &url], "n\n", true).contains("Cancelled"));
+    let installed = dir.join("Documents/imgo/tool/tool.AppImage");
+    assert!(!installed.exists());
+    run(dir, &["install", &url, "-y"], true);
+    assert_eq!(fs::read(installed).unwrap(), image(1));
+    server.join().unwrap();
+}
+
+#[test]
+fn changed_content_replaces_a_partial_and_a_damaged_cache_is_not_installed() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = tmp.path();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/Tool.AppImage", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for request in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let headers = BufReader::new(&stream)
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .to_lowercase();
+            assert_eq!(headers.contains("range: bytes=20000-"), request == 1);
+            assert!(!headers.contains("if-none-match"));
+            let version = if request == 0 { 1 } else { 2 };
+            write!(stream, "HTTP/1.1 200 OK\r\nETag: \"v{version}\"\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n").unwrap();
+            let len = if request == 0 { 20000 } else { 100000 };
+            stream.write_all(&image(version)[..len]).unwrap();
+        }
+    });
+    run(dir, &["install", &url, "-y"], false);
+    run(dir, &["install", &url, "-y"], true);
+    let installed = dir.join("Documents/imgo/tool/tool.AppImage");
+    assert_eq!(fs::read(&installed).unwrap(), image(2));
+    run(dir, &["uninstall", "tool", "-y"], true);
+    let cache = dir.join(format!("imgo-{}", rustix::process::geteuid().as_raw()));
+    assert_eq!(
+        cache.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    let cached = fs::read_dir(&cache)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().unwrap() == "part")
+        .unwrap();
+    fs::write(cached, image(3)).unwrap();
+    run(dir, &["install", &url, "-y"], true);
+    assert_eq!(fs::read(installed).unwrap(), image(2));
+    server.join().unwrap();
+}
+
+#[test]
+fn completed_install_retry_does_not_need_another_download() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = tmp.path();
+    let url = server(vec![image(1)]);
+    answer(dir, &["install", &url], "n\n", true);
+    run(dir, &["install", &url, "-y"], true);
+    assert_eq!(
+        fs::read(dir.join("Documents/imgo/editor/editor.AppImage")).unwrap(),
+        image(1)
+    );
+}
+
+#[test]
+fn private_releases_use_gh_for_metadata_assets_and_checksums() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dir = tmp.path();
+    let gh = dir.join(".local/bin/gh");
+    fs::create_dir_all(gh.parent().unwrap()).unwrap();
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+set -eu
+[ "$1 $2 $3 $4" = 'api --hostname github.com -H' ]
+case "$5 $6" in
+    'Accept: application/vnd.github+json repos/org/tool/releases?per_page=30&page=1')
+        /bin/cat releases.json ;;
+    'Accept: application/octet-stream repos/org/tool/releases/assets/42')
+        if [ -f interrupted ]; then
+            /bin/head -c 30000 app
+            exit 1
+        elif [ "$#" = 9 ]; then
+            [ "$7 $8 $9" = '--include -H Range: bytes=30000-' ]
+            printf 'HTTP/2.0 206 Partial Content\r\nContent-Range: bytes 30000-99999/100000\r\n\r\n'
+            /bin/tail -c +30001 app
+        else
+            [ ! -f require_resume ]
+            /bin/cat app
+        fi
+        [ ! -f failed ] ;;
+    'Accept: application/octet-stream repos/org/tool/releases/assets/43')
+        /bin/cat checksum ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let release = |version: &str, marker: u8| {
+        let bytes = image(marker);
+        let hash = hex::encode(Sha256::digest(&bytes));
+        let json = serde_json::json!([{
+            "tag_name": version, "prerelease": false, "assets": [
+                {"id":42, "name":"Tool.AppImage", "size":bytes.len(), "browser_download_url":"https://example.invalid/app",
+                 "digest": format!("sha256:{hash}")},
+                {"id":43, "name":"Tool.AppImage.sha256", "browser_download_url":"https://example.invalid/checksum"}
+            ]
+        }]);
+        fs::write(dir.join("releases.json"), json.to_string()).unwrap();
+        fs::write(dir.join("app"), bytes).unwrap();
+        fs::write(dir.join("checksum"), hash).unwrap();
+    };
+    release("v1", 1);
+    assert!(run(dir, &["list", "--versions", "org/tool"], true).contains("Tool.AppImage"));
+    fs::write(dir.join("interrupted"), "").unwrap();
+    run(dir, &["install", "org/tool", "-y"], false);
+    fs::remove_file(dir.join("interrupted")).unwrap();
+    fs::write(dir.join("require_resume"), "").unwrap();
+    run(dir, &["install", "https://github.com/org/tool", "-y"], true);
+    run(dir, &["uninstall", "tool", "-y"], true);
+    fs::write(dir.join("failed"), "").unwrap();
+    run(dir, &["install", "org/tool", "-y"], true);
+    fs::remove_file(dir.join("require_resume")).unwrap();
+    let info = run(dir, &["info", "tool"], true);
+    assert!(info.contains("GitHub SHA-256") && info.contains("Checksum file"));
+    let installed = dir.join("Documents/imgo/tool/tool.AppImage");
+    release("v2", 2);
+    fs::write(dir.join("failed"), "").unwrap();
+    assert!(run(dir, &["update", "tool", "-y"], false).contains("gh api failed"));
+    assert_eq!(fs::read(&installed).unwrap(), image(1));
+    fs::remove_file(dir.join("failed")).unwrap();
+    run(dir, &["update", "--all", "-y"], true);
+    assert_eq!(fs::read(installed).unwrap(), image(2));
+    fs::write(dir.join("checksum"), "0".repeat(64)).unwrap();
+    assert!(run(dir, &["update", "tool", "--check"], false).contains("checksum file"));
+}
+
+#[test]
 fn unchanged_direct_link_skips_download_but_repairs_damaged_file() {
     let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let dir = tmp.path();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/Tool.AppImage", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
-        for conditional in [false, true, true, false] {
+        for conditional in [false, true, true, true] {
             let (mut stream, _) = listener.accept().unwrap();
             let headers = BufReader::new(&stream)
                 .lines()

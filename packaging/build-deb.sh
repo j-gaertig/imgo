@@ -25,7 +25,7 @@ Maintainer: J. Gae. <262263607+j-gaertig@users.noreply.github.com>
 Section: utils
 Priority: optional
 Depends: libc6 (>= 2.35), libgcc-s1
-Suggests: gpgv
+Suggests: gpgv, gh
 Homepage: https://github.com/j-gaertig/imgo
 Description: Command-line AppImage manager for Linux
 EOF

@@ -1,6 +1,6 @@
 use std::env::consts::ARCH;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::{
@@ -9,12 +9,25 @@ use crate::{
     ui,
 };
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Asset {
     pub name: String,
     #[serde(rename = "browser_download_url")]
     pub url: String,
     pub digest: Option<String>,
+    pub size: Option<u64>,
+    id: Option<u64>,
+    #[serde(skip)]
+    pub gh_path: Option<String>,
+}
+
+impl Asset {
+    pub fn small_file(&self) -> Result<Vec<u8>> {
+        match &self.gh_path {
+            Some(endpoint) => download::github_small_asset(endpoint),
+            None => download::small_file(&self.url),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,6 +81,9 @@ impl From<GitLabRelease> for Release {
                     name,
                     url,
                     digest: None,
+                    size: None,
+                    id: None,
+                    gh_path: None,
                 }
             })
             .collect();
@@ -116,14 +132,33 @@ impl Release {
     }
 }
 
+fn github_page(repo: &str, query: &str) -> Result<Vec<Release>> {
+    let endpoint = format!("repos/{repo}/releases?{query}");
+    // The releases request itself checks gh's access. Public repos also work without gh.
+    let data = match download::github_json(&endpoint) {
+        Ok(data) => data,
+        Err(error) => {
+            let url = format!("https://api.github.com/{endpoint}");
+            let public = download::small_file(&url).with_context(|| {
+                format!("Cannot access {repo}. For private repos, run 'gh auth login' and check permissions. {error}")
+            })?;
+            return Ok(serde_json::from_slice(&public)?);
+        }
+    };
+    let mut releases: Vec<Release> = serde_json::from_slice(&data)?;
+    for asset in releases.iter_mut().flat_map(|r| &mut r.assets) {
+        // Only send authenticated requests to GitHub, never to a URL from an asset.
+        let id = asset.id.context("Missing GitHub release asset ID")?;
+        asset.gh_path = Some(format!("repos/{repo}/releases/assets/{id}"));
+    }
+    Ok(releases)
+}
+
 fn page(source: &Source, number: usize) -> Result<(Vec<Release>, bool)> {
     const PAGE_SIZE: usize = 30;
     let query = format!("per_page={PAGE_SIZE}&page={number}");
     let mut releases: Vec<Release> = match source {
-        Source::GitHub { repo } => {
-            let url = format!("https://api.github.com/repos/{repo}/releases?{query}");
-            serde_json::from_slice(&download::small_file(&url)?)?
-        }
+        Source::GitHub { repo } => github_page(repo, &query)?,
         Source::GitLab { repo } => {
             let id = repo.replace('/', "%2F");
             let url = format!("https://gitlab.com/api/v4/projects/{id}/releases?{query}");
