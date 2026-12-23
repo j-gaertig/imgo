@@ -21,12 +21,12 @@ cat > "$root/DEBIAN/control" <<EOF
 Package: imgo
 Version: $version-1
 Architecture: amd64
-Maintainer: J. Gae. <262263607+j-gaertig@users.noreply.github.com>
+Maintainer: J. Gae. <262263607+jndotg@users.noreply.github.com>
 Section: utils
 Priority: optional
 Depends: libc6 (>= 2.35), libgcc-s1
 Suggests: gpgv, gh
-Homepage: https://github.com/j-gaertig/imgo
+Homepage: https://github.com/jndotg/imgo
 Description: Command-line AppImage manager for Linux
 EOF
 
